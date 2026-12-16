@@ -1,0 +1,402 @@
+// Prisma schema for the Pakistan Real Estate platform.
+// Docs: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  // Pooled connection (Neon "-pooler" host / Supabase port 6543) used at runtime.
+  url       = env("DATABASE_URL")
+  // Direct (non-pooled) connection used by Prisma Migrate / db push.
+  directUrl = env("DIRECT_URL")
+}
+
+// ─────────────────────────────────────────────────────────────
+// Enums
+// ─────────────────────────────────────────────────────────────
+
+enum Role {
+  BUYER
+  AGENT
+  ADMIN
+}
+
+enum Purpose {
+  SALE
+  RENT
+}
+
+enum PropertyType {
+  HOUSE
+  PLOT
+  FLAT
+  COMMERCIAL
+  FARMHOUSE
+}
+
+enum AreaUnit {
+  MARLA
+  KANAL
+  SQFT
+  SQYD
+}
+
+enum PropertyStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  SOLD
+}
+
+enum InquiryStatus {
+  NEW
+  CONTACTED
+  CLOSED
+}
+
+enum SubscriptionStatus {
+  PENDING
+  ACTIVE
+  EXPIRED
+  CANCELLED
+}
+
+enum PaymentMethod {
+  JAZZCASH
+  EASYPAISA
+  BANK_TRANSFER
+  CARD
+  CASH
+  // Simulated gateway used in test mode (src/lib/payments/mock.ts). Never real money.
+  MOCK
+}
+
+enum PaymentStatus {
+  PENDING
+  COMPLETED
+  FAILED
+  REFUNDED
+}
+
+enum ReportReason {
+  FAKE_LISTING
+  WRONG_PRICE
+  WRONG_DETAILS
+  ALREADY_SOLD
+  DUPLICATE
+  OFFENSIVE
+  OTHER
+}
+
+enum ReportStatus {
+  OPEN
+  RESOLVED
+  DISMISSED
+}
+
+enum ProjectStatus {
+  UPCOMING
+  ONGOING
+  COMPLETED
+}
+
+// ─────────────────────────────────────────────────────────────
+// Models
+// ─────────────────────────────────────────────────────────────
+
+model User {
+  id           String   @id @default(cuid())
+  name         String
+  email        String   @unique
+  phone        String?  @unique
+  // Nullable so OAuth-only users can be supported later.
+  passwordHash String?
+  role         Role     @default(BUYER)
+  image        String?
+  isVerified   Boolean  @default(false)
+  // Blocked users can't log in, and existing sessions lose access on the next request.
+  isBlocked    Boolean  @default(false)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  agency        Agency?
+  properties    Property[]
+  favorites     Favorite[]
+  inquiries     Inquiry[]
+  notifications Notification[]
+  subscriptions Subscription[]
+  payments      Payment[]
+  reports       PropertyReport[]
+
+  @@index([role])
+  @@index([isBlocked])
+}
+
+model Agency {
+  id          String   @id @default(cuid())
+  name        String
+  logo        String?
+  description String?
+  // Public office number shown on the agent profile (the agent's own phone stays on User).
+  phone       String?
+  ownerId     String   @unique
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  owner User @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+}
+
+model Property {
+  id            String         @id @default(cuid())
+  title         String
+  description   String
+  purpose       Purpose
+  type          PropertyType
+  // Price in PKR (whole rupees). BigInt because prices can exceed the Int32 range (≈ 214 crore).
+  price         BigInt
+  area          Float
+  areaUnit      AreaUnit
+  bedrooms      Int?
+  bathrooms     Int?
+  city          String
+  locality      String
+  address       String?
+  latitude      Float?
+  longitude     Float?
+  features      String[]       @default([])
+  status        PropertyStatus @default(PENDING)
+  isFeatured    Boolean        @default(false)
+  featuredUntil DateTime?
+  isVerified    Boolean        @default(false)
+  views         Int            @default(0)
+  ownerId       String
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
+
+  owner      User                @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  images     PropertyImage[]
+  favorites  Favorite[]
+  inquiries  Inquiry[]
+  reports    PropertyReport[]
+  dailyViews PropertyViewDaily[]
+  boosts     FeaturedBoost[]
+
+  // Every public query filters on status = APPROVED, so it leads each search index.
+  // /properties (Buy/Rent tabs, city, type), newest first:
+  @@index([status, purpose, city, type, createdAt(sort: Desc)])
+  // Homepage "latest" and unfiltered /properties:
+  @@index([status, createdAt(sort: Desc)])
+  // Price sorts and price-range filters:
+  @@index([status, price])
+  // Map view "search this area" (bounding box):
+  @@index([status, latitude, longitude])
+  // Expiry cron + featured carousel:
+  @@index([isFeatured, featuredUntil])
+  // Agent dashboard, listing limits, public agent profiles:
+  @@index([ownerId, status])
+}
+
+model PropertyImage {
+  id         String  @id @default(cuid())
+  url        String
+  // Cloudinary public_id, needed to delete the asset later.
+  publicId   String?
+  propertyId String
+  order      Int     @default(0)
+
+  property Property @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+
+  @@index([propertyId, order])
+}
+
+model Favorite {
+  userId     String
+  propertyId String
+  createdAt  DateTime @default(now())
+
+  user     User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  property Property @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+
+  @@id([userId, propertyId])
+  @@index([propertyId])
+}
+
+model Inquiry {
+  id         String        @id @default(cuid())
+  propertyId String
+  buyerId    String
+  message    String
+  phone      String
+  status     InquiryStatus @default(NEW)
+  visitDate  DateTime?
+  // Private CRM notes, visible only to the listing's agent.
+  notes      String?
+  createdAt  DateTime      @default(now())
+  updatedAt  DateTime      @updatedAt
+
+  property Property @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+  buyer    User     @relation(fields: [buyerId], references: [id], onDelete: Cascade)
+
+  @@index([propertyId, status])
+  // /my-inquiries (newest first) and the per-listing resend cooldown.
+  @@index([buyerId, createdAt])
+}
+
+// Views per listing per day (Pakistan time), for the agent dashboard charts.
+// Property.views stays the all-time total.
+model PropertyViewDaily {
+  propertyId String
+  day        DateTime @db.Date
+  count      Int      @default(0)
+
+  property Property @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+
+  @@id([propertyId, day])
+  @@index([day])
+}
+
+// A user flagging a listing for admin review. One report per user per listing.
+model PropertyReport {
+  id         String       @id @default(cuid())
+  propertyId String
+  reporterId String
+  reason     ReportReason
+  details    String?
+  status     ReportStatus @default(OPEN)
+  createdAt  DateTime     @default(now())
+  updatedAt  DateTime     @updatedAt
+
+  property Property @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+  reporter User     @relation(fields: [reporterId], references: [id], onDelete: Cascade)
+
+  @@unique([propertyId, reporterId])
+  @@index([status, createdAt])
+}
+
+model Notification {
+  id        String   @id @default(cuid())
+  userId    String
+  title     String
+  body      String
+  // In-app path to open when the notification is clicked, e.g. /dashboard/leads.
+  link      String?
+  isRead    Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, isRead, createdAt])
+}
+
+model Package {
+  id            String   @id @default(cuid())
+  name          String   @unique
+  // Price in PKR (whole rupees).
+  price         Int
+  durationDays  Int
+  maxListings   Int
+  featuredSlots Int
+  isActive      Boolean  @default(true)
+  createdAt     DateTime @default(now())
+
+  subscriptions Subscription[]
+  payments      Payment[]
+}
+
+model Subscription {
+  id        String             @id @default(cuid())
+  userId    String
+  packageId String
+  startDate DateTime
+  endDate   DateTime
+  status    SubscriptionStatus @default(PENDING)
+  createdAt DateTime           @default(now())
+  updatedAt DateTime           @default(now()) @updatedAt
+
+  user    User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  package Package         @relation(fields: [packageId], references: [id], onDelete: Restrict)
+  payment Payment?
+  boosts  FeaturedBoost[]
+
+  @@index([userId, status])
+  @@index([status, endDate])
+}
+
+model Payment {
+  id             String        @id @default(cuid())
+  userId         String
+  // Amount in PKR (whole rupees).
+  amount         Int
+  method         PaymentMethod
+  status         PaymentStatus @default(PENDING)
+  // Which provider handled it ("mock", later "jazzcash" / "easypaisa"; "seed" for sample data).
+  provider       String        @default("manual")
+  // True for simulated (test-mode) payments: no real money moved.
+  isTest         Boolean       @default(false)
+  // Gateway / bank transaction reference.
+  reference      String?       @unique
+  failureReason  String?
+  // Sent by the checkout dialog; the same key twice (e.g. a double click) is one purchase.
+  idempotencyKey String?
+  // What was bought, and the plan it activated once COMPLETED.
+  packageId      String?
+  subscriptionId String?       @unique
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @default(now()) @updatedAt
+
+  user         User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  package      Package?      @relation(fields: [packageId], references: [id], onDelete: SetNull)
+  subscription Subscription? @relation(fields: [subscriptionId], references: [id], onDelete: SetNull)
+
+  @@unique([userId, idempotencyKey])
+  @@index([userId, createdAt])
+  @@index([status, createdAt])
+}
+
+// One "Boost / Feature" of a listing, paid for with a featured slot of a subscription.
+// Slots used = boosts on that subscription. propertyId is nullable (SetNull) so
+// deleting a boosted listing doesn't hand the slot back.
+model FeaturedBoost {
+  id             String   @id @default(cuid())
+  subscriptionId String
+  propertyId     String?
+  days           Int
+  startsAt       DateTime
+  endsAt         DateTime
+  createdAt      DateTime @default(now())
+
+  subscription Subscription @relation(fields: [subscriptionId], references: [id], onDelete: Cascade)
+  property     Property?    @relation(fields: [propertyId], references: [id], onDelete: SetNull)
+
+  @@index([subscriptionId])
+  @@index([propertyId])
+}
+
+// A housing society / development shown on /projects. Managed by admins only.
+model Project {
+  id            String        @id @default(cuid())
+  name          String
+  // Public URL: /projects/<slug>
+  slug          String        @unique
+  city          String
+  developerName String
+  description   String
+  coverImage    String
+  // Extra gallery photos (the cover is shown first and isn't repeated here).
+  images        String[]      @default([])
+  // Lowest price in PKR (whole rupees). BigInt for the same reason as Property.price.
+  startingPrice BigInt
+  status        ProjectStatus @default(UPCOMING)
+  paymentPlan   String?
+  amenities     String[]      @default([])
+  latitude      Float
+  longitude     Float
+  isFeatured    Boolean       @default(false)
+  createdAt     DateTime      @default(now())
+
+  // /projects: city and status filters, featured first, then newest.
+  @@index([city, status])
+  @@index([isFeatured, createdAt(sort: Desc)])
+}
